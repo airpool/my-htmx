@@ -1,0 +1,371 @@
+# =====================================================================
+# Envoy edge proxy - codelab / api-codelab / infra-codelab / gateway-codelab
+# Target version: Envoy v1.40.x (validated on 1.40.2, no deprecated fields)
+# =====================================================================
+
+# Admin API: health (/ready), stats, graceful drain. Published to the
+# host's 127.0.0.1 ONLY (see docker-compose.yml) - never expose publicly.
+admin:
+  address:
+    socket_address:
+      address: 0.0.0.0
+      port_value: 9901
+
+static_resources:
+  listeners:
+    # ------------------------------------------------------------------
+    # HTTP :8080 (host :80) -> 301 redirect to HTTPS
+    # ------------------------------------------------------------------
+    - name: listener_http_redirect
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: http_redirect
+                use_remote_address: true
+                internal_address_config: {}
+                route_config:
+                  name: redirect_route
+                  virtual_hosts:
+                    - name: redirect_all
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: /
+                          redirect:
+                            https_redirect: true
+                            response_code: MOVED_PERMANENTLY
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+    # ------------------------------------------------------------------
+    # HTTPS :8443 (host :443)
+    # ------------------------------------------------------------------
+    - name: listener_https
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8443
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                # Edge best practice: Envoy is the client-facing proxy, so it sets
+                # X-Forwarded-For from the real client IP and strips spoofed x-envoy-* headers.
+                use_remote_address: true
+                internal_address_config: {}
+                normalize_path: true
+                merge_slashes: true
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                route_config:
+                  name: local_route
+
+                  # ---- Security headers for ALL hosts ----
+                  response_headers_to_add:
+                    - header:
+                        key: Strict-Transport-Security
+                        value: "max-age=31536000; includeSubDomains"
+                      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                    - header:
+                        key: X-Content-Type-Options
+                        value: "nosniff"
+                      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                    - header:
+                        key: Referrer-Policy
+                        value: "strict-origin-when-cross-origin"
+                      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                    - header:
+                        key: Permissions-Policy
+                        value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+                      append_action: OVERWRITE_IF_EXISTS_OR_ADD
+
+                  virtual_hosts:
+                    # ---------------- codelab.sirim.my (dev portal UI) ----------------
+                    - name: devportal
+                      domains:
+                        - codelab.sirim.my
+                      # Same-origin web app: no CORS needed -> strip any backend CORS headers
+                      response_headers_to_remove:
+                        - access-control-allow-origin
+                        - access-control-allow-credentials
+                        - access-control-allow-methods
+                        - access-control-allow-headers
+                      response_headers_to_add:
+                        - header:
+                            key: X-Frame-Options
+                            value: "SAMEORIGIN"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        # REPORT-ONLY first. When the browser console (F12) shows no CSP
+                        # violations, rename key to Content-Security-Policy to enforce.
+                        - header:
+                            key: Content-Security-Policy-Report-Only
+                            value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://api-codelab.sirim.my https://gateway-codelab.sirim.my wss://codelab.sirim.my; frame-src 'self' https://gateway-codelab.sirim.my; frame-ancestors 'self'; base-uri 'self'; form-action 'self' https://gateway-codelab.sirim.my; object-src 'none'"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      routes:
+                        - match:
+                            prefix: /api/proxy/
+                          route:
+                            cluster: devportal
+                            upgrade_configs:
+                              - upgrade_type: CONNECT
+                        - match:
+                            prefix: /
+                          route:
+                            cluster: devportal
+                            upgrade_configs:
+                              - upgrade_type: CONNECT
+
+                    # ---------------- api-codelab.sirim.my ----------------
+                    - name: webapi
+                      domains:
+                        - api-codelab.sirim.my
+                      # CORS: fixed allow-list; backend CORS headers stripped so the
+                      # backend can no longer reflect arbitrary Origins.
+                      typed_per_filter_config:
+                        envoy.filters.http.cors:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+                          allow_origin_string_match:
+                            - exact: "https://codelab.sirim.my"
+                          allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+                          allow_headers: "authorization, content-type, accept, x-requested-with"
+                          allow_credentials: true
+                          max_age: "86400"
+                      response_headers_to_remove:
+                        - access-control-allow-origin
+                        - access-control-allow-credentials
+                        - access-control-allow-methods
+                        - access-control-allow-headers
+                      response_headers_to_add:
+                        - header:
+                            key: X-Frame-Options
+                            value: "DENY"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - header:
+                            key: Content-Security-Policy
+                            value: "default-src 'none'; frame-ancestors 'none'"
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                      routes:
+                        - match:
+                            prefix: /api/
+                          route:
+                            cluster: uscwebapi
+                        - match:
+                            prefix: /
+                          route:
+                            cluster: uscwebapi
+
+                    # ---------------- infra-codelab.sirim.my ----------------
+                    - name: backend
+                      domains:
+                        - infra-codelab.sirim.my
+                      routes:
+                        - match:
+                            prefix: /
+                          route:
+                            cluster: k3s
+                            upgrade_configs:
+                              - upgrade_type: CONNECT
+
+                    # ---------------- gateway-codelab.sirim.my ----------------
+                    - name: apiservice
+                      domains:
+                        - gateway-codelab.sirim.my
+                      typed_per_filter_config:
+                        envoy.filters.http.cors:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy
+                          allow_origin_string_match:
+                            - exact: "https://codelab.sirim.my"
+                          allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+                          allow_headers: "authorization, content-type, accept, x-requested-with"
+                          allow_credentials: true
+                          max_age: "86400"
+                      response_headers_to_remove:
+                        - access-control-allow-origin
+                        - access-control-allow-credentials
+                        - access-control-allow-methods
+                        - access-control-allow-headers
+                      routes:
+                        # Login / identity / CMS pages keep their own CSP & framing rules
+                        # (OIDC silent-renew iframes from codelab.sirim.my must still work).
+                        - match:
+                            prefix: /security/connect/token
+                          route:
+                            cluster: uscgateway
+                        - match:
+                            prefix: /security/
+                          route:
+                            cluster: uscgateway
+                        - match:
+                            prefix: /strapi/
+                          route:
+                            cluster: strapi
+                            prefix_rewrite: /
+                        - match:
+                            prefix: /idp/
+                          route:
+                            cluster: idp
+                            prefix_rewrite: /
+                        # Everything else = JSON API -> strict headers
+                        - match:
+                            prefix: /
+                          route:
+                            cluster: uscgateway
+                            timeout: 0s
+                          response_headers_to_add:
+                            - header:
+                                key: X-Frame-Options
+                                value: "DENY"
+                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                            - header:
+                                key: Content-Security-Policy
+                                value: "default-src 'none'; frame-ancestors 'none'"
+                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
+
+                http_filters:
+                  - name: envoy.filters.http.cors
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                http2_protocol_options:
+                  allow_connect: true
+                upgrade_configs:
+                  - upgrade_type: websocket
+                    enabled: true
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_params:
+                  tls_minimum_protocol_version: TLSv1_2
+                tls_certificates:
+                  - certificate_chain:
+                      filename: /etc/envoy/cert/Full_STAR_sirim_my.crt
+                    private_key:
+                      filename: /etc/envoy/cert/wildcardsirim.key
+
+  clusters:
+    - name: devportal
+      connect_timeout: 0.25s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: devportal
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.40
+                      port_value: 3000
+    - name: idp
+      connect_timeout: 0.25s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: idp
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.40
+                      port_value: 5002
+    - name: strapi
+      connect_timeout: 0.25s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: strapi
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.40
+                      port_value: 1337
+    - name: uscwebapi
+      connect_timeout: 0.25s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: uscwebapi
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.40
+                      port_value: 5000
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.41
+                      port_value: 5000
+    - name: k3s
+      connect_timeout: 0.25s
+      type: LOGICAL_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: k3s
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.38
+                      port_value: 8080
+    - name: uscgateway
+      connect_timeout: 60s
+      type: STRICT_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: uscgateway
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.40
+                      port_value: 5001
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.41
+                      port_value: 5001
+      health_checks:
+        - timeout: 1s
+          interval: 10s
+          interval_jitter: 1s
+          unhealthy_threshold: 6
+          healthy_threshold: 1
+          http_health_check:
+            path: /
+    - name: http
+      connect_timeout: 0.25s
+      type: LOGICAL_DNS
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: http
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 172.16.79.39
+                      port_value: 10000
